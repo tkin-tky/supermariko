@@ -1,24 +1,295 @@
 <!DOCTYPE html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <title>スーパーマリオ</title>
-    <style>
-      * {
-        padding: 0;
-        margin: 0;
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Retro Runner - Browser Game</title>
+  <style>
+    * { box-sizing: border-box; padding: 0; margin: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #111; touch-action: none;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #wrap {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; justify-content: center; align-items: center;
+      background: linear-gradient(#111, #222);
+    }
+    canvas {
+      background: #8fd3ff;
+      display: block;
+      width: min(100vw, 150vh);
+      height: auto;
+      max-height: 100vh;
+      image-rendering: pixelated;
+      border: 4px solid #333;
+      box-shadow: 0 0 24px rgba(0,0,0,.5);
+    }
+    #pad {
+      position: fixed; inset: 0; pointer-events: none; display: none;
+    }
+    .btn {
+      position: absolute; width: 72px; height: 72px; border-radius: 999px;
+      border: 3px solid rgba(255,255,255,.75);
+      background: rgba(0,0,0,.35); color: white; font-weight: 800;
+      display: grid; place-items: center; user-select: none; pointer-events: auto;
+      text-shadow: 1px 1px #000; backdrop-filter: blur(2px);
+    }
+    .btn:active, .btn.down { background: rgba(255,255,255,.25); }
+    #left { left: 28px; bottom: 36px; }
+    #right { left: 114px; bottom: 36px; }
+    #jump { right: 30px; bottom: 38px; width: 86px; height: 86px; }
+    #dash { right: 128px; bottom: 44px; }
+    #start { left: 50%; transform: translateX(-50%); bottom: 42px; width: 92px; height: 46px; border-radius: 18px; font-size: 13px; }
+    @media (pointer: coarse) { #pad { display: block; } }
+    @media (orientation: portrait) {
+      canvas { width: 100vw; margin-top: -12vh; }
+      #left { bottom: 74px; } #right { bottom: 74px; }
+      #jump { bottom: 76px; } #dash { bottom: 82px; } #start { bottom: 20px; }
+    }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="maincanvas" width="960" height="640"></canvas>
+</div>
+<div id="pad" aria-hidden="true">
+  <div class="btn" id="left">←</div>
+  <div class="btn" id="right">→</div>
+  <div class="btn" id="dash">DASH</div>
+  <div class="btn" id="jump">JUMP</div>
+  <div class="btn" id="start">START</div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('maincanvas');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const TILE = 40;
+  const input = { left:false, right:false, jump:false, dash:false, start:false };
+  let state = 'title';
+  let cameraX = 0;
+  let score = 0;
+  let coins = 0;
+  let timeLeft = 300;
+  let lastTick = performance.now();
+  let messageTimer = 0;
+
+  const levelRows = [
+    '................................................................................................',
+    '................................................................................................',
+    '................................................................................................',
+    '................................................................................................',
+    '.........................................................................................F......',
+    '..................C.................C.....................C.............C..................F......',
+    '..............BBBBB............BBBBBBBB...............BBBBBBBB.....BBBBBBBB.................F......',
+    '..........................................................................................F......',
+    '.....C...............E..........................E....................E.....................F......',
+    '....BBBB...........BBBBB.........C.............BBBB.............BBBBBBBBBB.................F......',
+    '...............................BBBBB......................................................F......',
+    '...............E...........................................E..............................F......',
+    'GGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGGG',
+    'GGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGGGGGGG....GGGGGGGGGGGGGGGGGGGGG'
+  ];
+  const level = levelRows.map(r => r.split(''));
+  const levelWidth = levelRows[0].length * TILE;
+
+  const player = {
+    x: 80, y: 260, w: 28, h: 36, vx: 0, vy: 0,
+    onGround: false, lives: 3, inv: 0, facing: 1
+  };
+  let enemies = [];
+
+  function resetLevel(full=false) {
+    player.x = 80; player.y = 260; player.vx = 0; player.vy = 0; player.onGround = false; player.inv = 0;
+    cameraX = 0; timeLeft = 300; messageTimer = 0;
+    if (full) { score = 0; coins = 0; player.lives = 3; }
+    enemies = [];
+    for (let y = 0; y < level.length; y++) {
+      for (let x = 0; x < level[y].length; x++) {
+        if (level[y][x] === 'E') enemies.push({ x:x*TILE+6, y:y*TILE+8, w:28, h:32, vx:-1, alive:true });
       }
-      canvas {
-        background: #eee;
-        display: block;
-        margin: 0 auto;
+    }
+  }
+
+  function solidAt(tx, ty) {
+    if (ty < 0 || ty >= level.length || tx < 0 || tx >= level[0].length) return false;
+    return level[ty][tx] === 'G' || level[ty][tx] === 'B';
+  }
+  function tileAtPixel(px, py) { return { tx: Math.floor(px/TILE), ty: Math.floor(py/TILE) }; }
+  function rects(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+
+  function moveEntity(e) {
+    e.x += e.vx;
+    let left = Math.floor(e.x/TILE), right = Math.floor((e.x+e.w)/TILE);
+    let top = Math.floor(e.y/TILE), bottom = Math.floor((e.y+e.h-1)/TILE);
+    if (e.vx > 0) {
+      for (let ty=top; ty<=bottom; ty++) if (solidAt(right, ty)) { e.x = right*TILE-e.w-0.01; e.vx = 0; break; }
+    } else if (e.vx < 0) {
+      for (let ty=top; ty<=bottom; ty++) if (solidAt(left, ty)) { e.x = (left+1)*TILE+0.01; e.vx = 0; break; }
+    }
+    e.y += e.vy;
+    left = Math.floor(e.x/TILE); right = Math.floor((e.x+e.w)/TILE);
+    top = Math.floor(e.y/TILE); bottom = Math.floor((e.y+e.h)/TILE);
+    e.onGround = false;
+    if (e.vy > 0) {
+      for (let tx=left; tx<=right; tx++) if (solidAt(tx, bottom)) { e.y = bottom*TILE-e.h-0.01; e.vy = 0; e.onGround = true; break; }
+    } else if (e.vy < 0) {
+      for (let tx=left; tx<=right; tx++) if (solidAt(tx, top)) { e.y = (top+1)*TILE+0.01; e.vy = 0; break; }
+    }
+  }
+
+  function update(dt) {
+    if (input.start) {
+      if (state === 'title' || state === 'gameover' || state === 'clear') { resetLevel(true); state = 'play'; }
+      input.start = false;
+    }
+    if (state !== 'play') return;
+    timeLeft -= dt;
+    if (timeLeft <= 0) loseLife();
+    if (player.inv > 0) player.inv -= dt;
+    const accel = input.dash ? 0.72 : 0.52;
+    const max = input.dash ? 5.6 : 3.7;
+    if (input.left) { player.vx -= accel; player.facing = -1; }
+    if (input.right) { player.vx += accel; player.facing = 1; }
+    if (!input.left && !input.right) player.vx *= 0.82;
+    player.vx = Math.max(-max, Math.min(max, player.vx));
+    if (input.jump && player.onGround) { player.vy = -13.2; player.onGround = false; }
+    player.vy += 0.62;
+    player.vy = Math.min(player.vy, 14);
+    moveEntity(player);
+    if (player.y > H + 120) loseLife();
+
+    collectCoins();
+    for (const en of enemies) {
+      if (!en.alive) continue;
+      en.vy = (en.vy || 0) + 0.55;
+      const aheadX = en.vx < 0 ? en.x-2 : en.x+en.w+2;
+      const footY = en.y+en.h+6;
+      if (solidAt(Math.floor(aheadX/TILE), Math.floor((en.y+en.h/2)/TILE)) || !solidAt(Math.floor(aheadX/TILE), Math.floor(footY/TILE))) en.vx *= -1;
+      moveEntity(en);
+      if (rects(player, en)) {
+        if (player.vy > 1 && player.y + player.h - en.y < 20) { en.alive = false; player.vy = -9.5; score += 200; }
+        else if (player.inv <= 0) loseLife();
       }
-    </style>
-  </head>
-  <body>
-    <canvas id="maincanvas" width="960" height="640">
-    <script>
-      // JavaScriptのコードがここに入ります
-    </script>
-  </body>
+    }
+    const pTile = tileAtPixel(player.x + player.w/2, player.y + player.h/2);
+    if (level[pTile.ty] && level[pTile.ty][pTile.tx] === 'F') state = 'clear';
+    cameraX = Math.max(0, Math.min(player.x - 260, levelWidth - W));
+  }
+
+  function collectCoins() {
+    const points = [
+      [player.x, player.y], [player.x+player.w, player.y], [player.x, player.y+player.h], [player.x+player.w, player.y+player.h]
+    ];
+    for (const [px,py] of points) {
+      const {tx,ty} = tileAtPixel(px,py);
+      if (level[ty] && level[ty][tx] === 'C') {
+        level[ty][tx] = '.'; coins++; score += 100; messageTimer = 0.25;
+      }
+    }
+  }
+
+  function loseLife() {
+    if (player.inv > 0) return;
+    player.lives--;
+    if (player.lives <= 0) { state = 'gameover'; return; }
+    const lives = player.lives;
+    resetLevel(false);
+    player.lives = lives;
+    player.inv = 2.0;
+  }
+
+  function drawTile(ch, x, y) {
+    if (ch === 'G') {
+      ctx.fillStyle = '#5a381c'; ctx.fillRect(x,y,TILE,TILE);
+      ctx.fillStyle = '#2fa243'; ctx.fillRect(x,y,TILE,10);
+      ctx.fillStyle = '#75451f'; ctx.fillRect(x+4,y+18,12,6); ctx.fillRect(x+24,y+28,10,6);
+    } else if (ch === 'B') {
+      ctx.fillStyle = '#b7682f'; ctx.fillRect(x,y,TILE,TILE);
+      ctx.strokeStyle = '#7b3a1a'; ctx.lineWidth = 3; ctx.strokeRect(x+2,y+2,TILE-4,TILE-4);
+      ctx.beginPath(); ctx.moveTo(x+4,y+20); ctx.lineTo(x+36,y+20); ctx.stroke();
+    } else if (ch === 'C') {
+      ctx.fillStyle = '#ffd34d'; ctx.beginPath(); ctx.arc(x+20,y+20,12,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#fff4a3'; ctx.fillRect(x+18,y+10,4,20);
+    } else if (ch === 'F') {
+      ctx.fillStyle = '#333'; ctx.fillRect(x+16,y,TILE-24,TILE);
+      ctx.fillStyle = '#e94747'; ctx.fillRect(x-14,y+6,30,18);
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0,0,W,H);
+    ctx.fillStyle = '#8fd3ff'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = '#fff'; for (let i=0;i<7;i++) cloud(100+i*170-(cameraX*.25%170), 70+(i%3)*40);
+    ctx.save(); ctx.translate(-cameraX,0);
+    const start = Math.floor(cameraX/TILE), end = Math.ceil((cameraX+W)/TILE);
+    for (let y=0; y<level.length; y++) for (let x=start; x<=end; x++) if (level[y][x] && level[y][x] !== '.') drawTile(level[y][x], x*TILE, y*TILE);
+    for (const en of enemies) if (en.alive) drawEnemy(en);
+    drawPlayer();
+    ctx.restore();
+    drawHud();
+    if (state === 'title') overlay('RETRO RUNNER', 'Enter / START で開始', '← → 移動  Space/JUMP  Shift/DASH');
+    if (state === 'gameover') overlay('GAME OVER', 'Enter / START で再挑戦', '');
+    if (state === 'clear') overlay('STAGE CLEAR!', `SCORE ${score}  COINS ${coins}`, 'Enter / START で再プレイ');
+  }
+  function cloud(x,y){ ctx.beginPath(); ctx.arc(x,y,18,0,Math.PI*2); ctx.arc(x+22,y-8,24,0,Math.PI*2); ctx.arc(x+48,y,18,0,Math.PI*2); ctx.fill(); }
+  function drawPlayer(){
+    if (player.inv > 0 && Math.floor(performance.now()/100)%2===0) return;
+    const x=player.x, y=player.y;
+    ctx.fillStyle='#1246a0'; ctx.fillRect(x+5,y+16,18,18);
+    ctx.fillStyle='#f2b37a'; ctx.fillRect(x+7,y+4,18,16);
+    ctx.fillStyle='#d73333'; ctx.fillRect(x+3,y,24,8); ctx.fillRect(x+2,y+30,10,8); ctx.fillRect(x+18,y+30,10,8);
+    ctx.fillStyle='#111'; ctx.fillRect(x+(player.facing>0?19:8),y+10,4,4);
+  }
+  function drawEnemy(e){
+    ctx.fillStyle='#8b4ac9'; ctx.fillRect(e.x,e.y+8,e.w,e.h-8);
+    ctx.fillStyle='#5e2c91'; ctx.fillRect(e.x+4,e.y,e.w-8,14);
+    ctx.fillStyle='#fff'; ctx.fillRect(e.x+7,e.y+12,5,5); ctx.fillRect(e.x+17,e.y+12,5,5);
+    ctx.fillStyle='#111'; ctx.fillRect(e.x+9,e.y+14,2,2); ctx.fillRect(e.x+19,e.y+14,2,2);
+  }
+  function drawHud(){
+    ctx.fillStyle='rgba(0,0,0,.45)'; ctx.fillRect(0,0,W,44);
+    ctx.fillStyle='#fff'; ctx.font='bold 22px monospace';
+    ctx.fillText(`SCORE ${score}`, 22, 30);
+    ctx.fillText(`COIN ${coins}`, 250, 30);
+    ctx.fillText(`LIFE ${player.lives}`, 430, 30);
+    ctx.fillText(`TIME ${Math.max(0, Math.ceil(timeLeft))}`, 610, 30);
+  }
+  function overlay(title, sub, note){
+    ctx.fillStyle='rgba(0,0,0,.62)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff'; ctx.textAlign='center';
+    ctx.font='bold 56px monospace'; ctx.fillText(title,W/2,250);
+    ctx.font='bold 25px monospace'; ctx.fillText(sub,W/2,315);
+    ctx.font='18px sans-serif'; ctx.fillText(note,W/2,365);
+    ctx.textAlign='left';
+  }
+
+  function loop(now){
+    const dt = Math.min(0.033, (now-lastTick)/1000); lastTick=now;
+    update(dt); draw(); requestAnimationFrame(loop);
+  }
+  function setKey(k,v){
+    if (k==='ArrowLeft') input.left=v;
+    if (k==='ArrowRight') input.right=v;
+    if (k===' ' || k==='Spacebar') input.jump=v;
+    if (k==='Shift') input.dash=v;
+    if (k==='Enter') input.start=v;
+  }
+  window.addEventListener('keydown', e => { setKey(e.key,true); if(['ArrowLeft','ArrowRight',' ','Spacebar','Shift','Enter'].includes(e.key)) e.preventDefault(); });
+  window.addEventListener('keyup', e => { setKey(e.key,false); if(['ArrowLeft','ArrowRight',' ','Spacebar','Shift','Enter'].includes(e.key)) e.preventDefault(); });
+  const map = { left:'left', right:'right', jump:'jump', dash:'dash', start:'start' };
+  for (const id of Object.keys(map)) {
+    const el = document.getElementById(id);
+    const on = e => { e.preventDefault(); input[map[id]]=true; el.classList.add('down'); };
+    const off = e => { e.preventDefault(); input[map[id]]=false; el.classList.remove('down'); };
+    el.addEventListener('pointerdown', on); el.addEventListener('pointerup', off); el.addEventListener('pointercancel', off); el.addEventListener('pointerleave', off);
+  }
+  document.addEventListener('gesturestart', e => e.preventDefault());
+  resetLevel(true); requestAnimationFrame(loop);
+})();
+</script>
+</body>
 </html>
